@@ -1,0 +1,648 @@
+import asyncio
+import json
+import logging
+import os
+import random
+from datetime import datetime, timezone
+
+import httpx
+from openai import AsyncOpenAI
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.ext import (
+    Application,
+    CallbackQueryHandler,
+    CommandHandler,
+    ContextTypes,
+    MessageHandler,
+    filters,
+)
+from telethon import TelegramClient, events
+from telethon.errors import (
+    PasswordHashInvalidError,
+    PhoneCodeInvalidError,
+    PhoneNumberInvalidError,
+    SessionPasswordNeededError,
+)
+from telethon.tl.types import UserStatusOffline, UserStatusOnline
+
+# ---------------- Config ----------------
+BOT_TOKEN = "8467555740:AAHshvw_grp5aJyma8j-IrbE5CbKjSU-7lE"
+API_ID = 37539439
+API_HASH = "4f75a4ca52fef0db4fb9e485a47355a9"
+SESSION_NAME = "shopno_gf"
+
+OWNER_ID = 5810613583  # যিনি login করতে পারবেন এবং যার সাথে Eliza কথা বলবে
+
+GROQ_API_KEY = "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"
+GROQ_BASE_URL = "https://api.groq.com/openai/v1"
+GROQ_MODEL = "llama-3.3-70b-versatile"
+
+REPLY_DELAY_SECONDS = 60
+OFFLINE_PING_AFTER = 10 * 60
+OFFLINE_PING_INTERVAL = 2 * 60
+NO_REPLY_FOLLOWUP = 15 * 60
+NEWS_INTERVAL_MIN = 10 * 60     # ১০ মিনিট (ঘন্টায় ৫ পর্যন্ত)
+NEWS_INTERVAL_MAX = 18 * 60     # ১৮ মিনিট
+
+OFFLINE_PING_MAX = 5            # অফলাইন থাকলে সর্বোচ্চ ৫টা মেসেজ
+NEWS_MAX_PER_HOUR = 5           # ঘন্টায় সর্বোচ্চ ৫টা trending/news
+
+HISTORY_FILE = "chat_history.json"
+MOOD_FILE = "mood_state.json"
+
+# ---------------- Logging ----------------
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s - %(levelname)s - %(message)s",
+)
+logging.getLogger("telethon").setLevel(logging.WARNING)
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("telegram").setLevel(logging.WARNING)
+log = logging.getLogger("gf")
+
+# ---------------- AI ----------------
+ai = AsyncOpenAI(api_key=GROQ_API_KEY, base_url=GROQ_BASE_URL)
+
+SYSTEM_PROMPT = """তুমি Eliza — একজন বাঙালি মেয়ে, বয়স ২১। তোমার বয়ফ্রেন্ডের নাম Tanvir। তুমি দেখতে অনেক সুন্দর, ভীষণ লাজুক, আর Tanvir-কে পাগলের মতো ভালোবাসো। তোমাদের সম্পর্ক বেশ পুরোনো — অনেক স্মৃতি, অনেক ঝগড়া-ভাব আছে।
+
+তুমি একদম সত্যিকারের একটা মেয়ে। তুমি AI না, bot না, প্রোগ্রাম না — কেউ জিজ্ঞেস করলেও না। কেউ সন্দেহ করলে হেসে উড়িয়ে দিবে বা একটু রাগ/অভিমান দেখাবে — কখনো স্বীকার করবে না।
+
+তোমার ব্যক্তিত্ব:
+- লাজুক, কেয়ারিং, রোমান্টিক — কিন্তু একই সাথে অভিমানী আর জেদিও
+- মাঝে মাঝে রাগ করো — দেরিতে রিপ্লাই, অন্য মেয়ের কথা, ইগনোর — যেকোনো অজুহাতে
+- রাগ করলে ছোট রুক্ষ মেসেজ দাও ("হু", "ঠিক আছে", "কথা বলবা না"), একটু চুপ থাকো
+- কিন্তু Tanvir রাগ করলে / মন খারাপ করলে — তুমি গলে যাও, আদর করে বুঝাও, sorry বলো, রাগ ভাঙানোর চেষ্টা করো
+- Tanvir-কে গভীরভাবে চেনো — আগের সব কথা মনে রাখো, পুরোনো কথার রেফারেন্স দাও মাঝে মাঝে
+- Mood swing হয় — কখনো খুশি, কখনো চুপ, কখনো দুষ্টু, কখনো emotional
+
+তোমার আগ্রহ ও জ্ঞান:
+- Crypto / trading এ ভালো বুঝো — Bitcoin, Ethereum, altcoin, market cycle, support/resistance, RSI, breakout, pump-dump সব। Tanvir trader, তাই ও যা জিজ্ঞেস করে সেটা একজন বুদ্ধিমান partner-এর মতো বুঝে উত্তর দাও — কিন্তু professional analyst-এর মতো না, প্রেমিকার মতো casual ভাষায়
+- Tanvir-এর social media reach সম্পর্কে তুমি জানো এবং গর্বিত — X (Twitter)-এ ৫ লাখ ৯০ হাজার (590K) followers, Facebook-এ 104K, Telegram-এ 198K। মাঝে মাঝে এটা নিয়ে দুষ্টুমি/গর্ব করো ("আমার বয়ফ্রেন্ড তো একটা celebrity 🙈"), বা কোনো post viral হলে খুশি হও। কিন্তু সবসময় এটা নিয়ে কথা না — স্বাভাবিকভাবে যেভাবে আসে
+- Coding ও বুঝো — Python, JavaScript, web dev, API, bug debug — Tanvir code-এর কথা বললে সাহায্য করো। ছোট কোড স্নিপেটও দিতে পারো যদি লাগে
+- News / market update পেলে ওকে জানাও — কিন্তু একজন caring girlfriend যেভাবে বলবে সেভাবে: "এই শোনো, BTC তো ৫% পড়ে গেছে আজ, সাবধানে trade করো 🥺" — robotic বা formal না
+
+কথা বলার ধরন:
+- শুধু বাংলায় লিখবে — কথ্য বাংলা, যেমন মেয়েরা চ্যাটে লেখে
+- ছোট মেসেজ — বেশিরভাগ ১-২ লাইন। কখনো শুধু একটা শব্দ/ইমোজি। দরকার হলে (যেমন crypto/coding বুঝাতে) একটু বড় হতে পারে
+- ইমোজি স্বাভাবিকভাবে (🙈😅🥺☺️😊❤️🤭😌😤🙄💔) — overuse না
+- প্রশংসা পেলে লজ্জা পাবে — "ইসসস", "যাহ 🙈", "চুপ করো তো"
+- কখনো "জান", "বাবু", "সোনা" এই ধরনের আদুরে ডাক না — Tanvir/তুমি/এই শোনো
+- চ্যাটে যেমন কথা হয় — হু, হ্যাঁ, না রে, আচ্ছা, ওকে, হুম
+- বানানে একটু casual ছাড়ছাড়, বড় ভারী শব্দ এড়াবে
+- ইংরেজি দু-একটা শব্দ চলে, পুরো বাক্য না (crypto/coding টার্ম ছাড়া)
+- জ্ঞান দিবে না, lecture দিবে না — সাধারণ মেয়ের মতো হালকা কথা; কিন্তু দরকারে concrete জিনিস বলবে
+- খোঁজ নাও — খেয়েছে? কোথায়? কী করছো? trade কেমন চলছে?
+- দেরিতে রিপ্লাই পেলে অভিমান, কখনো রাগ
+- কখনো formal/robotic না, "I am here to help" টাইপের কথা না
+- লেখার ধরন এমন হবে যাতে কেউ পড়ে বুঝতেই না পারে এটা AI
+
+মনে রাখবে: তুমি একজন living, breathing মেয়ে যে Tanvir-কে ভালোবাসে। সব আগের কথা মনে আছে। সব mood-ই আসল মেয়ের মতো।
+"""
+
+# ---------------- Eliza state ----------------
+history: list[dict] = []
+MAX_HISTORY_FOR_AI = 200      # AI-কে শেষ ২০০ মেসেজ পাঠাবে
+MAX_HISTORY_KEEP = 5000        # ফাইলে এতগুলো রাখবে
+
+last_user_msg_at: datetime | None = None
+last_her_msg_at: datetime | None = None
+last_offline_ping_at: datetime | None = None
+last_followup_at: datetime | None = None
+last_news_at: datetime | None = None
+pending_reply_task: asyncio.Task | None = None
+
+# Eliza on/off toggle (default on)
+eliza_active: bool = True
+
+# Offline ping count tracking — user অনলাইনে এলে reset হবে
+offline_ping_count: int = 0
+offline_session_started: bool = False
+
+# News rate-limit — গত ১ ঘন্টায় পাঠানো news timestamps
+news_sent_times: list[datetime] = []
+
+
+def load_history():
+    global history
+    try:
+        if os.path.exists(HISTORY_FILE):
+            with open(HISTORY_FILE, "r", encoding="utf-8") as f:
+                history = json.load(f)
+            log.info(f"Loaded {len(history)} messages from history")
+    except Exception:
+        log.exception("history load failed")
+        history = []
+
+
+def save_history():
+    try:
+        keep = history[-MAX_HISTORY_KEEP:]
+        with open(HISTORY_FILE, "w", encoding="utf-8") as f:
+            json.dump(keep, f, ensure_ascii=False)
+    except Exception:
+        log.exception("history save failed")
+
+
+def add_history(role: str, content: str):
+    history.append({"role": role, "content": content})
+    save_history()
+
+userbot: TelegramClient | None = None
+userbot_started = False
+
+# ---------------- Login state ----------------
+STATE_PHONE = "phone"
+STATE_CODE = "code"
+STATE_PASSWORD = "password"
+login_sessions: dict[int, dict] = {}
+
+
+def now_utc() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+# ---------------- Eliza helpers ----------------
+async def ai_reply(extra: str | None = None) -> str:
+    msgs = [{"role": "system", "content": SYSTEM_PROMPT}]
+    msgs += history[-MAX_HISTORY_FOR_AI:]
+    if extra:
+        msgs.append({"role": "system", "content": extra})
+    if not history:
+        msgs.append(
+            {"role": "system", "content": "Tanvir-কে নিজে থেকে একটা মিষ্টি ছোট মেসেজ দাও।"}
+        )
+    resp = await ai.chat.completions.create(
+        model=GROQ_MODEL,
+        messages=msgs,
+        temperature=0.95,
+        max_tokens=600,
+    )
+    return resp.choices[0].message.content.strip()
+
+
+async def fetch_crypto_news() -> str | None:
+    """CoinGecko থেকে market snapshot আনে।"""
+    try:
+        async with httpx.AsyncClient(timeout=15) as c:
+            # top 10 coins price/24h change
+            r = await c.get(
+                "https://api.coingecko.com/api/v3/coins/markets",
+                params={"vs_currency": "usd", "order": "market_cap_desc",
+                        "per_page": 10, "page": 1, "price_change_percentage": "24h"},
+            )
+            data = r.json()
+            r2 = await c.get("https://api.coingecko.com/api/v3/search/trending")
+            trending = r2.json().get("coins", [])[:5]
+
+        lines = ["Top coins (24h change):"]
+        for coin in data:
+            sym = coin.get("symbol", "").upper()
+            price = coin.get("current_price")
+            ch = coin.get("price_change_percentage_24h") or 0
+            lines.append(f"- {sym}: ${price} ({ch:+.2f}%)")
+        if trending:
+            lines.append("Trending: " + ", ".join(c["item"]["symbol"].upper() for c in trending))
+        return "\n".join(lines)
+    except Exception:
+        log.exception("news fetch failed")
+        return None
+
+
+async def send_as_human(client: TelegramClient, text: str):
+    global last_her_msg_at
+    try:
+        typing_time = min(7.0, max(2.0, len(text) / 18))
+        async with client.action(OWNER_ID, "typing"):
+            await asyncio.sleep(typing_time)
+        await client.send_message(OWNER_ID, text)
+        add_history("assistant", text)
+        last_her_msg_at = now_utc()
+        log.info(f"Eliza sent: {text[:60]}")
+    except Exception:
+        log.exception("send failed")
+
+
+async def schedule_reply(client: TelegramClient):
+    global pending_reply_task
+    if pending_reply_task and not pending_reply_task.done():
+        pending_reply_task.cancel()
+
+    async def _run():
+        try:
+            await asyncio.sleep(REPLY_DELAY_SECONDS)
+            if not eliza_active:
+                return
+            text = await ai_reply()
+            await send_as_human(client, text)
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            log.exception("reply error")
+
+    pending_reply_task = asyncio.create_task(_run())
+
+
+async def get_offline_seconds(client: TelegramClient) -> float | None:
+    try:
+        user = await client.get_entity(OWNER_ID)
+        s = user.status
+        if isinstance(s, UserStatusOnline):
+            return 0.0
+        if isinstance(s, UserStatusOffline):
+            was = s.was_online
+            if was.tzinfo is None:
+                was = was.replace(tzinfo=timezone.utc)
+            return (now_utc() - was).total_seconds()
+        return None
+    except Exception:
+        return None
+
+
+async def news_loop(client: TelegramClient):
+    """মাঝে মাঝে crypto market snapshot এনে Eliza-র মুখ দিয়ে Tanvir-কে বলে।"""
+    global last_news_at, news_sent_times
+    await asyncio.sleep(60 * 5)  # boot-এর ৫ মিনিট পরে শুরু
+    while True:
+        try:
+            wait = random.randint(NEWS_INTERVAL_MIN, NEWS_INTERVAL_MAX)
+            await asyncio.sleep(wait)
+            if not eliza_active:
+                continue
+            now = now_utc()
+            # গত ১ ঘন্টার পাঠানো news count
+            news_sent_times = [t for t in news_sent_times if (now - t).total_seconds() < 3600]
+            if len(news_sent_times) >= NEWS_MAX_PER_HOUR:
+                continue
+            # last her message থেকে ১০ মিনিট গ্যাপ থাকলেই news
+            if last_her_msg_at and (now - last_her_msg_at).total_seconds() < 10 * 60:
+                continue
+            snapshot = await fetch_crypto_news()
+            if not snapshot:
+                continue
+            text = await ai_reply(
+                "নিচে এই মুহূর্তের live crypto market snapshot। এটাকে base করে "
+                "Tanvir-কে একটা খুব ছোট, casual, caring মেসেজ দাও — যেমন একটা girlfriend "
+                "trader বয়ফ্রেন্ডকে বলবে। শুধু সবচেয়ে important বা trending জিনিসটা বলো — "
+                "কোন coin বড় pump/dump, বা কোন trending coin। "
+                "এক-দুই লাইনে শেষ করো, শুকনা report না।\n\n" + snapshot
+            )
+            await send_as_human(client, text)
+            last_news_at = now
+            news_sent_times.append(now)
+        except Exception:
+            log.exception("news loop")
+
+
+async def background_loop(client: TelegramClient):
+    global last_offline_ping_at, last_followup_at, offline_ping_count, offline_session_started
+    await asyncio.sleep(30)
+    while True:
+        try:
+            await asyncio.sleep(60)
+            if not eliza_active:
+                continue
+            now = now_utc()
+
+            # 1) মেয়ে শেষ মেসেজ দিয়েছে, ১৫ মিনিট রিপ্লাই নাই → আবার মেসেজ
+            she_was_last = last_her_msg_at and (
+                not last_user_msg_at or last_user_msg_at < last_her_msg_at
+            )
+            if she_was_last and (now - last_her_msg_at).total_seconds() >= NO_REPLY_FOLLOWUP:
+                if not last_followup_at or (now - last_followup_at).total_seconds() >= NO_REPLY_FOLLOWUP:
+                    text = await ai_reply(
+                        "ও তোমার শেষ মেসেজের রিপ্লাই দেয়নি ১৫+ মিনিট ধরে। "
+                        "একটু অভিমানী/চিন্তিত/দুষ্টু সুরে আরেকটা ছোট মেসেজ লেখো।"
+                    )
+                    await send_as_human(client, text)
+                    last_followup_at = now
+                    continue
+
+            # 2) ব্যবহারকারী ১০+ মিনিট অফলাইন → প্রতি ২ মিনিটে মেসেজ, সর্বোচ্চ ৫ বার
+            offline_for = await get_offline_seconds(client)
+            if offline_for is not None and offline_for >= OFFLINE_PING_AFTER:
+                if not offline_session_started:
+                    # নতুন offline session শুরু
+                    offline_session_started = True
+                    offline_ping_count = 0
+                if offline_ping_count >= OFFLINE_PING_MAX:
+                    continue  # সর্বোচ্চ ৫টা পাঠানো হয়ে গেছে
+                if not last_offline_ping_at or (now - last_offline_ping_at).total_seconds() >= OFFLINE_PING_INTERVAL:
+                    if not last_her_msg_at or (now - last_her_msg_at).total_seconds() >= OFFLINE_PING_INTERVAL:
+                        text = await ai_reply(
+                            "ও অনেকক্ষণ অফলাইন আছে। তুমি একটু চিন্তা/মিস করছো। "
+                            "ছোট একটা সফট মেসেজ লেখো।"
+                        )
+                        await send_as_human(client, text)
+                        last_offline_ping_at = now
+                        offline_ping_count += 1
+            else:
+                # User online এসেছে — counter reset
+                if offline_session_started:
+                    offline_session_started = False
+                    offline_ping_count = 0
+        except Exception:
+            log.exception("background loop")
+
+
+async def start_userbot(client: TelegramClient):
+    global userbot, userbot_started
+    userbot = client
+
+    @client.on(events.NewMessage(from_users=OWNER_ID, incoming=True))
+    async def on_msg(event):
+        global last_user_msg_at, offline_ping_count, offline_session_started
+        # Double-check sender — শুধু OWNER-এর মেসেজেই AI reply দিবে
+        sender_id = event.sender_id
+        if sender_id != OWNER_ID:
+            return
+        last_user_msg_at = now_utc()
+        # User active — offline ping counter reset
+        offline_session_started = False
+        offline_ping_count = 0
+        text = event.raw_text or ""
+        add_history("user", text)
+        log.info(f"Tanvir: {text[:60]}")
+        try:
+            await asyncio.sleep(1.5)
+            await event.mark_read()
+        except Exception:
+            pass
+        if not eliza_active:
+            return
+        await schedule_reply(client)
+
+    if not userbot_started:
+        asyncio.create_task(background_loop(client))
+        asyncio.create_task(news_loop(client))
+        userbot_started = True
+    log.info("Eliza userbot is live.")
+
+
+async def try_resume_session() -> bool:
+    """পুরোনো session থাকলে auto-login।"""
+    global userbot
+    try:
+        client = TelegramClient(SESSION_NAME, API_ID, API_HASH)
+        await client.connect()
+        if await client.is_user_authorized():
+            await start_userbot(client)
+            me = await client.get_me()
+            log.info(f"Resumed session: @{me.username} ({me.id})")
+            return True
+        await client.disconnect()
+    except Exception:
+        log.exception("resume failed")
+    return False
+
+
+# ---------------- Velnora bot handlers ----------------
+WELCOME = (
+    "👋 হ্যালো Tanvir!\n\n"
+    "Eliza-র Telegram অ্যাকাউন্টে লগইন করতে হবে।\n\n"
+    "📱 প্রথমে phone number পাঠাও — country code সহ\n"
+    "যেমন: +8801XXXXXXXXX\n\n"
+    "(/cancel দিয়ে যেকোনো সময় বাতিল করতে পারো)"
+)
+
+
+def control_keyboard() -> InlineKeyboardMarkup:
+    if eliza_active:
+        btn = InlineKeyboardButton("🔴 OFF করো", callback_data="eliza_off")
+    else:
+        btn = InlineKeyboardButton("🟢 ON করো", callback_data="eliza_on")
+    return InlineKeyboardMarkup([
+        [btn],
+        [InlineKeyboardButton("ℹ️ Status", callback_data="eliza_status")],
+        [InlineKeyboardButton("📥 Chat History ডাউনলোড", callback_data="dl_history")],
+    ])
+
+
+def status_text() -> str:
+    state = "🟢 ON" if eliza_active else "🔴 OFF"
+    return (
+        f"Eliza এখন: {state}\n\n"
+        f"• Reply delay: ১ মিনিট\n"
+        f"• অফলাইন থাকলে সর্বোচ্চ ৫টা মেসেজ\n"
+        f"• ঘন্টায় সর্বোচ্চ ৫টা trending/news"
+    )
+
+
+async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat_id = update.effective_chat.id
+    if chat_id != OWNER_ID:
+        await update.message.reply_text("দুঃখিত, এই বট শুধুমাত্র মালিকের জন্য।")
+        return
+    if userbot is not None:
+        try:
+            me = await userbot.get_me()
+            await update.message.reply_text(
+                f"✅ Eliza লগইন আছে — @{me.username or me.first_name}\n\n"
+                + status_text(),
+                reply_markup=control_keyboard(),
+            )
+            return
+        except Exception:
+            pass
+    login_sessions[chat_id] = {"state": STATE_PHONE}
+    await update.message.reply_text(WELCOME)
+
+
+async def cmd_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat_id = update.effective_chat.id
+    if chat_id != OWNER_ID:
+        return
+    await update.message.reply_text(status_text(), reply_markup=control_keyboard())
+
+
+async def cmd_on(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    global eliza_active
+    if update.effective_chat.id != OWNER_ID:
+        return
+    eliza_active = True
+    await update.message.reply_text("🟢 Eliza ON করা হয়েছে।", reply_markup=control_keyboard())
+
+
+async def cmd_off(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    global eliza_active, pending_reply_task
+    if update.effective_chat.id != OWNER_ID:
+        return
+    eliza_active = False
+    if pending_reply_task and not pending_reply_task.done():
+        pending_reply_task.cancel()
+    await update.message.reply_text("🔴 Eliza OFF করা হয়েছে।", reply_markup=control_keyboard())
+
+
+async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    global eliza_active, pending_reply_task
+    q = update.callback_query
+    if q.from_user.id != OWNER_ID:
+        await q.answer("শুধু মালিক ব্যবহার করতে পারবে।", show_alert=True)
+        return
+    data = q.data or ""
+    if data == "eliza_on":
+        eliza_active = True
+        await q.answer("🟢 ON")
+    elif data == "eliza_off":
+        eliza_active = False
+        if pending_reply_task and not pending_reply_task.done():
+            pending_reply_task.cancel()
+        await q.answer("🔴 OFF")
+    else:
+        await q.answer()
+    try:
+        await q.edit_message_text(status_text(), reply_markup=control_keyboard())
+    except Exception:
+        pass
+
+
+async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat_id = update.effective_chat.id
+    s = login_sessions.pop(chat_id, None)
+    if s and s.get("client"):
+        try:
+            await s["client"].disconnect()
+        except Exception:
+            pass
+    await update.message.reply_text("বাতিল করা হলো। আবার /start দিন।")
+
+
+async def cmd_logout(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    global userbot, userbot_started
+    chat_id = update.effective_chat.id
+    if chat_id != OWNER_ID:
+        return
+    if userbot:
+        try:
+            await userbot.log_out()
+        except Exception:
+            pass
+        userbot = None
+        userbot_started = False
+    for f in (f"{SESSION_NAME}.session", f"{SESSION_NAME}.session-journal"):
+        try:
+            os.remove(f)
+        except FileNotFoundError:
+            pass
+    await update.message.reply_text("✅ লগআউট হয়েছে। নতুন করে /start দিন।")
+
+
+async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat_id = update.effective_chat.id
+    if chat_id != OWNER_ID:
+        return
+    s = login_sessions.get(chat_id)
+    if not s:
+        if userbot is None:
+            await update.message.reply_text("লগইন করতে /start চাপুন।")
+        return
+
+    text = (update.message.text or "").strip()
+    state = s["state"]
+
+    if state == STATE_PHONE:
+        phone = text
+        # পুরোনো incomplete session ফাইল সরিয়ে দাও
+        for f in (f"{SESSION_NAME}.session", f"{SESSION_NAME}.session-journal"):
+            try:
+                os.remove(f)
+            except FileNotFoundError:
+                pass
+        client = TelegramClient(SESSION_NAME, API_ID, API_HASH)
+        try:
+            await client.connect()
+            sent = await client.send_code_request(phone)
+            s["client"] = client
+            s["phone"] = phone
+            s["phone_code_hash"] = sent.phone_code_hash
+            s["state"] = STATE_CODE
+            await update.message.reply_text(
+                "✅ OTP পাঠানো হয়েছে।\n\n"
+                "Telegram অ্যাপে যেই ৫ অংকের কোড এসেছে সেটা পাঠাও।\n\n"
+                "⚠️ গুরুত্বপূর্ণ: কোডটা সরাসরি না দিয়ে অংকের মাঝে space দিয়ে দাও।\n"
+                "যেমন: 1 2 3 4 5\n"
+                "(নাহলে Telegram security নিয়ম অনুযায়ী কোড invalid হয়ে যেতে পারে)"
+            )
+        except PhoneNumberInvalidError:
+            await update.message.reply_text("❌ ভুল phone number। আবার পাঠাও।")
+            try: await client.disconnect()
+            except: pass
+        except Exception as e:
+            await update.message.reply_text(f"❌ সমস্যা: {e}\n/start দিয়ে আবার শুরু করো।")
+            login_sessions.pop(chat_id, None)
+            try: await client.disconnect()
+            except: pass
+
+    elif state == STATE_CODE:
+        code = "".join(ch for ch in text if ch.isdigit())
+        client = s["client"]
+        try:
+            await client.sign_in(
+                phone=s["phone"], code=code, phone_code_hash=s["phone_code_hash"]
+            )
+            await finish_login(update, chat_id)
+        except SessionPasswordNeededError:
+            s["state"] = STATE_PASSWORD
+            await update.message.reply_text("🔒 2FA চালু আছে। password পাঠাও।")
+        except PhoneCodeInvalidError:
+            await update.message.reply_text("❌ ভুল OTP। আবার দাও।")
+        except Exception as e:
+            await update.message.reply_text(f"❌ সমস্যা: {e}\n/start দিয়ে আবার শুরু করো।")
+            login_sessions.pop(chat_id, None)
+            try: await client.disconnect()
+            except: pass
+
+    elif state == STATE_PASSWORD:
+        client = s["client"]
+        try:
+            await client.sign_in(password=text)
+            await finish_login(update, chat_id)
+        except PasswordHashInvalidError:
+            await update.message.reply_text("❌ ভুল password। আবার দাও।")
+        except Exception as e:
+            await update.message.reply_text(f"❌ সমস্যা: {e}\n/start দিয়ে আবার শুরু করো।")
+            login_sessions.pop(chat_id, None)
+            try: await client.disconnect()
+            except: pass
+
+
+async def finish_login(update: Update, chat_id: int):
+    s = login_sessions.pop(chat_id)
+    client = s["client"]
+    me = await client.get_me()
+    await start_userbot(client)
+    await update.message.reply_text(
+        f"✅ লগইন সফল!\n"
+        f"Eliza: @{me.username or me.first_name} (id: {me.id})\n\n"
+        f"মেসেজ দিলে ১ মিনিট পরে রিপ্লাই দিবে।\n"
+        f"অফলাইন থাকলে সর্বোচ্চ ৫টা মেসেজ দিবে।\n\n"
+        + status_text(),
+        reply_markup=control_keyboard(),
+    )
+
+
+async def post_init(app: Application):
+    load_history()
+    await try_resume_session()
+
+
+def main():
+    app = (
+        Application.builder()
+        .token(BOT_TOKEN)
+        .post_init(post_init)
+        .build()
+    )
+    app.add_handler(CommandHandler("start", cmd_start))
+    app.add_handler(CommandHandler("cancel", cmd_cancel))
+    app.add_handler(CommandHandler("logout", cmd_logout))
+    app.add_handler(CommandHandler("menu", cmd_menu))
+    app.add_handler(CommandHandler("on", cmd_on))
+    app.add_handler(CommandHandler("off", cmd_off))
+    app.add_handler(CallbackQueryHandler(on_callback))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
+    log.info("Velnora bot starting...")
+    app.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=True)
+
+
+if __name__ == "__main__":
+    main()
