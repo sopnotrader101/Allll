@@ -36,6 +36,11 @@ OWNER_ID = 5810613583  # যিনি login করতে পারবেন এ�
 GROQ_API_KEY = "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"
 GROQ_BASE_URL = "https://api.groq.com/openai/v1"
 GROQ_MODEL = "llama-3.3-70b-versatile"
+GROQ_FALLBACK_MODELS = [
+    "llama-3.1-8b-instant",
+    "llama3-70b-8192",
+    "llama3-8b-8192",
+]
 
 REPLY_DELAY_SECONDS = 60
 OFFLINE_PING_AFTER = 10 * 60
@@ -171,13 +176,27 @@ async def ai_reply(extra: str | None = None) -> str:
         msgs.append(
             {"role": "system", "content": "Tanvir-কে নিজে থেকে একটা মিষ্টি ছোট মেসেজ দাও।"}
         )
-    resp = await ai.chat.completions.create(
-        model=GROQ_MODEL,
-        messages=msgs,
-        temperature=0.95,
-        max_tokens=600,
-    )
-    return resp.choices[0].message.content.strip()
+    last_err = None
+    for model in [GROQ_MODEL] + GROQ_FALLBACK_MODELS:
+        try:
+            resp = await ai.chat.completions.create(
+                model=model,
+                messages=msgs,
+                temperature=0.95,
+                max_tokens=600,
+            )
+            if model != GROQ_MODEL:
+                log.warning(f"Used fallback model: {model}")
+            return resp.choices[0].message.content.strip()
+        except Exception as e:
+            last_err = e
+            err_str = str(e)
+            # Rate limit বা model error হলে fallback try করো
+            if "429" in err_str or "rate" in err_str.lower() or "limit" in err_str.lower() or "model" in err_str.lower():
+                log.warning(f"Model {model} failed ({err_str[:120]}), trying fallback...")
+                continue
+            raise
+    raise last_err if last_err else RuntimeError("AI reply failed")
 
 
 async def fetch_crypto_news() -> str | None:
@@ -190,18 +209,39 @@ async def fetch_crypto_news() -> str | None:
                 params={"vs_currency": "usd", "order": "market_cap_desc",
                         "per_page": 10, "page": 1, "price_change_percentage": "24h"},
             )
-            data = r.json()
-            r2 = await c.get("https://api.coingecko.com/api/v3/search/trending")
-            trending = r2.json().get("coins", [])[:5]
+            try:
+                data = r.json()
+            except Exception:
+                data = None
+            try:
+                trending_raw = r2.json()
+                trending = trending_raw.get("coins", [])[:5] if isinstance(trending_raw, dict) else []
+            except Exception:
+                trending = []
+
+        # data list of dicts না হলে (rate-limit ইত্যাদি) skip
+        if not isinstance(data, list):
+            log.warning(f"news: unexpected data type ({type(data).__name__}) — likely rate limited")
+            return None
 
         lines = ["Top coins (24h change):"]
         for coin in data:
-            sym = coin.get("symbol", "").upper()
+            if not isinstance(coin, dict):
+                continue
+            sym = (coin.get("symbol") or "").upper()
             price = coin.get("current_price")
             ch = coin.get("price_change_percentage_24h") or 0
             lines.append(f"- {sym}: ${price} ({ch:+.2f}%)")
         if trending:
-            lines.append("Trending: " + ", ".join(c["item"]["symbol"].upper() for c in trending))
+            try:
+                lines.append("Trending: " + ", ".join(
+                    (c.get("item", {}).get("symbol") or "").upper()
+                    for c in trending if isinstance(c, dict)
+                ))
+            except Exception:
+                pass
+        if len(lines) <= 1:
+            return None
         return "\n".join(lines)
     except Exception:
         log.exception("news fetch failed")
@@ -472,6 +512,28 @@ async def cmd_off(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("🔴 Eliza OFF করা হয়েছে।", reply_markup=control_keyboard())
 
 
+async def send_history_file(chat_id: int, context: ContextTypes.DEFAULT_TYPE):
+    """chat_history.json ফাইল আকারে পাঠায়।"""
+    if not os.path.exists(HISTORY_FILE) or os.path.getsize(HISTORY_FILE) == 0:
+        await context.bot.send_message(chat_id, "এখনো কোনো chat history নেই।")
+        return
+    caption = f"📥 Chat history ({len(history)} messages)"
+    with open(HISTORY_FILE, "rb") as f:
+        await context.bot.send_document(
+            chat_id=chat_id,
+            document=f,
+            filename=f"chat_history_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json",
+            caption=caption,
+        )
+
+
+async def cmd_history(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat_id = update.effective_chat.id
+    if chat_id != OWNER_ID:
+        return
+    await send_history_file(chat_id, context)
+
+
 async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     global eliza_active, pending_reply_task
     q = update.callback_query
@@ -487,6 +549,14 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if pending_reply_task and not pending_reply_task.done():
             pending_reply_task.cancel()
         await q.answer("🔴 OFF")
+    elif data == "dl_history":
+        await q.answer("পাঠাচ্ছি...")
+        try:
+            await send_history_file(q.from_user.id, context)
+        except Exception as e:
+            log.exception("history download failed")
+            await context.bot.send_message(q.from_user.id, f"❌ পাঠাতে সমস্যা: {e}")
+        return
     else:
         await q.answer()
     try:
@@ -638,6 +708,7 @@ def main():
     app.add_handler(CommandHandler("menu", cmd_menu))
     app.add_handler(CommandHandler("on", cmd_on))
     app.add_handler(CommandHandler("off", cmd_off))
+    app.add_handler(CommandHandler("history", cmd_history))
     app.add_handler(CallbackQueryHandler(on_callback))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
     log.info("Velnora bot starting...")
