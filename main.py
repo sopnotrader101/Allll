@@ -33,24 +33,28 @@ SESSION_NAME = "shopno_gf"
 
 OWNER_ID = 5810613583  # যিনি login করতে পারবেন এবং যার সাথে Eliza কথা বলবে
 
-GROQ_API_KEY = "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"
-GROQ_BASE_URL = "https://api.groq.com/openai/v1"
-GROQ_MODEL = "llama-3.3-70b-versatile"
-GROQ_FALLBACK_MODELS = [
-    "llama-3.1-8b-instant",
-    "llama3-70b-8192",
-    "llama3-8b-8192",
+# ---------------- Gemini AI (একমাত্র model) ----------------
+GEMINI_API_KEY = "AIzaSyA9RUUfgNqLPDNuKT5JzE0keKhP1oC62GI"
+GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
+# free quota বেশি যেগুলোর সেগুলো আগে — quota শেষ হলে পরেরটায় যাবে
+GEMINI_MODEL = "gemini-2.5-flash-lite"
+GEMINI_FALLBACK_MODELS = [
+    "gemini-2.0-flash-lite",
+    "gemini-2.0-flash",
+    "gemini-flash-latest",
+    "gemini-flash-lite-latest",
 ]
 
 REPLY_DELAY_SECONDS = 60
-OFFLINE_PING_AFTER = 10 * 60
-OFFLINE_PING_INTERVAL = 2 * 60
+OFFLINE_PING_AFTER = 5 * 60     # ৫ মিনিট অফলাইন হলেই শুরু
+OFFLINE_PING_INTERVAL = 5 * 60  # প্রতি ৫ মিনিট পর পর
 NO_REPLY_FOLLOWUP = 15 * 60
-NEWS_INTERVAL_MIN = 10 * 60     # ১০ মিনিট (ঘন্টায় ৫ পর্যন্ত)
-NEWS_INTERVAL_MAX = 18 * 60     # ১৮ মিনিট
 
-OFFLINE_PING_MAX = 5            # অফলাইন থাকলে সর্বোচ্চ ৫টা মেসেজ
-NEWS_MAX_PER_HOUR = 5           # ঘন্টায় সর্বোচ্চ ৫টা trending/news
+OFFLINE_PING_MAX = 0            # 0 = আনলিমিটেড
+NEWS_ENABLED = True             # news/trending চালু
+NEWS_INTERVAL_MIN = 10 * 60     # ১০ মিনিট
+NEWS_INTERVAL_MAX = 18 * 60     # ১৮ মিনিট
+NEWS_MAX_PER_HOUR = 5           # ঘন্টায় সর্বোচ্চ ৫টা
 
 HISTORY_FILE = "chat_history.json"
 MOOD_FILE = "mood_state.json"
@@ -65,8 +69,9 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("telegram").setLevel(logging.WARNING)
 log = logging.getLogger("gf")
 
-# ---------------- AI ----------------
-ai = AsyncOpenAI(api_key=GROQ_API_KEY, base_url=GROQ_BASE_URL)
+# ---------------- AI (Gemini only) ----------------
+ai = AsyncOpenAI(api_key=GEMINI_API_KEY, base_url=GEMINI_BASE_URL)
+log.info(f"Gemini AI ready ({GEMINI_MODEL})")
 
 SYSTEM_PROMPT = """তুমি Eliza — একজন বাঙালি মেয়ে, বয়স ২১। তোমার বয়ফ্রেন্ডের নাম Tanvir। তুমি দেখতে অনেক সুন্দর, ভীষণ লাজুক, আর Tanvir-কে পাগলের মতো ভালোবাসো। তোমাদের সম্পর্ক বেশ পুরোনো — অনেক স্মৃতি, অনেক ঝগড়া-ভাব আছে।
 
@@ -106,7 +111,7 @@ SYSTEM_PROMPT = """তুমি Eliza — একজন বাঙালি মে
 
 # ---------------- Eliza state ----------------
 history: list[dict] = []
-MAX_HISTORY_FOR_AI = 200      # AI-কে শেষ ২০০ মেসেজ পাঠাবে
+MAX_HISTORY_FOR_AI = 40       # AI-কে শেষ ৪০ মেসেজ পাঠাবে (token বাঁচাতে)
 MAX_HISTORY_KEEP = 5000        # ফাইলে এতগুলো রাখবে
 
 last_user_msg_at: datetime | None = None
@@ -167,33 +172,85 @@ def now_utc() -> datetime:
 
 
 # ---------------- Eliza helpers ----------------
+def _build_focus_hint() -> str | None:
+    """শেষ যে user message(গুলো) এসেছে তা AI-কে স্পষ্ট করে দেখায়, যাতে সঠিক reply দেয়।"""
+    if not history:
+        return None
+    # শেষ থেকে পরপর যতগুলো user মেসেজ আছে সেগুলো একসাথে নাও
+    latest_user_msgs = []
+    for m in reversed(history):
+        if m.get("role") == "user":
+            latest_user_msgs.append(m.get("content", ""))
+        else:
+            break
+    if not latest_user_msgs:
+        return None
+    latest_user_msgs.reverse()
+    combined = "\n".join(latest_user_msgs).strip()
+    if not combined:
+        return None
+    # খুব বড় হলে সংক্ষেপ
+    if len(combined) > 3500:
+        combined = combined[:3500] + " …"
+    return (
+        "এখন Tanvir-এর সর্বশেষ মেসেজের জবাব দাও। নিচে হুবহু সেই মেসেজ:\n"
+        f"---\n{combined}\n---\n"
+        "নিয়ম:\n"
+        "১) উপরের মেসেজের সরাসরি জবাব দাও — এর মূল প্রশ্ন/বিষয় ধরো, পুরোনো কোনো প্রসঙ্গে চলে যেও না।\n"
+        "২) মেসেজ বড় হলেও মূল কথাটা ধরে natural ছোট জবাব দাও — উত্তর এক-দুই বাক্যে শেষ করো (দরকার হলে বেশি)।\n"
+        "৩) Tanvir যা জিজ্ঞেস করেছে সেটাই answer করো; অপ্রাসঙ্গিক কথা না।\n"
+        "৪) তোমার চরিত্র বজায় রেখো — তুমি Eliza, ২১ বছরের বাঙালি গার্লফ্রেন্ড।"
+    )
+
+
 async def ai_reply(extra: str | None = None) -> str:
     msgs = [{"role": "system", "content": SYSTEM_PROMPT}]
-    msgs += history[-MAX_HISTORY_FOR_AI:]
+    # history থেকে শুধু content নাও — অন্য কোনো extra field থাকলে OpenAI-format-এ ভাঙে
+    clean_hist = [
+        {"role": m["role"], "content": str(m.get("content", ""))}
+        for m in history[-MAX_HISTORY_FOR_AI:]
+        if m.get("role") in ("user", "assistant")
+    ]
+    msgs += clean_hist
+    # extra (news/offline/followup ইত্যাদি) থাকলে সেটাই priority — স্বাভাবিক reply হলে latest message focus
     if extra:
         msgs.append({"role": "system", "content": extra})
-    if not history:
-        msgs.append(
-            {"role": "system", "content": "Tanvir-কে নিজে থেকে একটা মিষ্টি ছোট মেসেজ দাও।"}
-        )
+    else:
+        focus = _build_focus_hint()
+        if focus:
+            msgs.append({"role": "system", "content": focus})
+        elif not history:
+            msgs.append(
+                {"role": "system", "content": "Tanvir-কে নিজে থেকে একটা মিষ্টি ছোট মেসেজ দাও।"}
+            )
+
     last_err = None
-    for model in [GROQ_MODEL] + GROQ_FALLBACK_MODELS:
+    for model in [GEMINI_MODEL] + GEMINI_FALLBACK_MODELS:
         try:
             resp = await ai.chat.completions.create(
                 model=model,
                 messages=msgs,
-                temperature=0.95,
-                max_tokens=600,
+                temperature=0.9,
+                max_tokens=700,
             )
-            if model != GROQ_MODEL:
-                log.warning(f"Used fallback model: {model}")
+            if model != GEMINI_MODEL:
+                log.warning(f"Used fallback Gemini model: {model}")
             return resp.choices[0].message.content.strip()
         except Exception as e:
             last_err = e
             err_str = str(e)
-            # Rate limit বা model error হলে fallback try করো
-            if "429" in err_str or "rate" in err_str.lower() or "limit" in err_str.lower() or "model" in err_str.lower():
-                log.warning(f"Model {model} failed ({err_str[:120]}), trying fallback...")
+            low = err_str.lower()
+            is_rate = "429" in err_str or "rate" in low or "quota" in low or "too many" in low
+            is_model_dead = (
+                "404" in err_str
+                or "403" in err_str
+                or "not found" in low
+                or "blocked" in low
+                or "does not exist" in low
+                or "permission" in low
+            )
+            if is_rate or is_model_dead:
+                log.warning(f"Gemini {model} failed ({err_str[:120]}), trying next...")
                 continue
             raise
     raise last_err if last_err else RuntimeError("AI reply failed")
@@ -214,6 +271,7 @@ async def fetch_crypto_news() -> str | None:
             except Exception:
                 data = None
             try:
+                r2 = await c.get("https://api.coingecko.com/api/v3/search/trending")
                 trending_raw = r2.json()
                 trending = trending_raw.get("coins", [])[:5] if isinstance(trending_raw, dict) else []
             except Exception:
@@ -364,8 +422,8 @@ async def background_loop(client: TelegramClient):
                     # নতুন offline session শুরু
                     offline_session_started = True
                     offline_ping_count = 0
-                if offline_ping_count >= OFFLINE_PING_MAX:
-                    continue  # সর্বোচ্চ ৫টা পাঠানো হয়ে গেছে
+                if OFFLINE_PING_MAX > 0 and offline_ping_count >= OFFLINE_PING_MAX:
+                    continue
                 if not last_offline_ping_at or (now - last_offline_ping_at).total_seconds() >= OFFLINE_PING_INTERVAL:
                     if not last_her_msg_at or (now - last_her_msg_at).total_seconds() >= OFFLINE_PING_INTERVAL:
                         text = await ai_reply(
@@ -413,7 +471,8 @@ async def start_userbot(client: TelegramClient):
 
     if not userbot_started:
         asyncio.create_task(background_loop(client))
-        asyncio.create_task(news_loop(client))
+        if NEWS_ENABLED:
+            asyncio.create_task(news_loop(client))
         userbot_started = True
     log.info("Eliza userbot is live.")
 
@@ -453,18 +512,67 @@ def control_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
         [btn],
         [InlineKeyboardButton("ℹ️ Status", callback_data="eliza_status")],
+        [InlineKeyboardButton("⏱ Reply delay সেট করো", callback_data="set_delay")],
         [InlineKeyboardButton("📥 Chat History ডাউনলোড", callback_data="dl_history")],
     ])
+
+
+def fmt_delay(sec: int) -> str:
+    if sec < 60:
+        return f"{sec} সেকেন্ড"
+    m = sec / 60
+    if m == int(m):
+        return f"{int(m)} মিনিট"
+    return f"{m:.1f} মিনিট"
 
 
 def status_text() -> str:
     state = "🟢 ON" if eliza_active else "🔴 OFF"
     return (
         f"Eliza এখন: {state}\n\n"
-        f"• Reply delay: ১ মিনিট\n"
-        f"• অফলাইন থাকলে সর্বোচ্চ ৫টা মেসেজ\n"
+        f"• Reply delay: {fmt_delay(REPLY_DELAY_SECONDS)}\n"
+        f"• অফলাইন হলে প্রতি ৫ মিনিট পর পর মেসেজ (আনলিমিটেড)\n"
         f"• ঘন্টায় সর্বোচ্চ ৫টা trending/news"
     )
+
+
+# কে delay সেট করার জন্য number input-এর অপেক্ষায় আছে
+awaiting_delay: set[int] = set()
+
+
+def parse_delay(text: str) -> int | None:
+    """ '30', '30s', '2m', '2 মিনিট', '90 সেকেন্ড' → seconds। ভুল হলে None।"""
+    t = text.strip().lower().replace(",", ".")
+    if not t:
+        return None
+    is_min = False
+    is_sec = False
+    if any(k in t for k in ["মিনিট", "min", "m", "মি"]):
+        is_min = True
+    if any(k in t for k in ["সেকেন্ড", "sec", "s"]):
+        is_sec = True
+    num = ""
+    for ch in t:
+        if ch.isdigit() or ch == ".":
+            num += ch
+        elif num:
+            break
+    if not num:
+        return None
+    try:
+        val = float(num)
+    except ValueError:
+        return None
+    if is_min and not is_sec:
+        sec = int(val * 60)
+    elif is_sec:
+        sec = int(val)
+    else:
+        # default: শুধু সংখ্যা হলে সেকেন্ড ধরবে
+        sec = int(val)
+    if sec < 1 or sec > 3600:
+        return None
+    return sec
 
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -557,6 +665,21 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             log.exception("history download failed")
             await context.bot.send_message(q.from_user.id, f"❌ পাঠাতে সমস্যা: {e}")
         return
+    elif data == "set_delay":
+        awaiting_delay.add(q.from_user.id)
+        await q.answer()
+        await context.bot.send_message(
+            q.from_user.id,
+            f"⏱ এখন reply delay: <b>{fmt_delay(REPLY_DELAY_SECONDS)}</b>\n\n"
+            "নতুন value পাঠাও — যেমন:\n"
+            "• <code>30</code> বা <code>30s</code> → ৩০ সেকেন্ড\n"
+            "• <code>2m</code> বা <code>2 মিনিট</code> → ২ মিনিট\n"
+            "• <code>90 সেকেন্ড</code> → ৯০ সেকেন্ড\n\n"
+            "(১ থেকে ৩৬০০ সেকেন্ডের মধ্যে)\n"
+            "বাতিল করতে /cancel",
+            parse_mode="HTML",
+        )
+        return
     else:
         await q.answer()
     try:
@@ -567,13 +690,14 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
+    awaiting_delay.discard(chat_id)
     s = login_sessions.pop(chat_id, None)
     if s and s.get("client"):
         try:
             await s["client"].disconnect()
         except Exception:
             pass
-    await update.message.reply_text("বাতিল করা হলো। আবার /start দিন।")
+    await update.message.reply_text("বাতিল করা হলো।")
 
 
 async def cmd_logout(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -597,16 +721,37 @@ async def cmd_logout(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    global REPLY_DELAY_SECONDS
     chat_id = update.effective_chat.id
     if chat_id != OWNER_ID:
         return
+
+    text = (update.message.text or "").strip()
+
+    # Reply-delay সেট করার অপেক্ষায় থাকলে এটা আগে handle করো
+    if chat_id in awaiting_delay:
+        sec = parse_delay(text)
+        if sec is None:
+            await update.message.reply_text(
+                "❌ বুঝতে পারলাম না। যেমন: 30, 30s, 2m, 2 মিনিট, 90 সেকেন্ড\n"
+                "(১–৩৬০০ সেকেন্ডের মধ্যে)\nবাতিল করতে /cancel"
+            )
+            return
+        REPLY_DELAY_SECONDS = sec
+        awaiting_delay.discard(chat_id)
+        await update.message.reply_text(
+            f"✅ Reply delay সেট হলো: <b>{fmt_delay(sec)}</b>",
+            parse_mode="HTML",
+            reply_markup=control_keyboard(),
+        )
+        return
+
     s = login_sessions.get(chat_id)
     if not s:
         if userbot is None:
             await update.message.reply_text("লগইন করতে /start চাপুন।")
         return
 
-    text = (update.message.text or "").strip()
     state = s["state"]
 
     if state == STATE_PHONE:
