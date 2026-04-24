@@ -46,11 +46,11 @@ GEMINI_FALLBACK_MODELS = [
 ]
 
 REPLY_DELAY_SECONDS = 60
-OFFLINE_PING_AFTER = 5 * 60     # ৫ মিনিট অফলাইন হলেই শুরু
+OFFLINE_PING_AFTER = 10 * 60    # ১০ মিনিট অফলাইন হলে শুরু
 OFFLINE_PING_INTERVAL = 5 * 60  # প্রতি ৫ মিনিট পর পর
-NO_REPLY_FOLLOWUP = 15 * 60
+NO_REPLY_FOLLOWUP = 10 * 60     # শেষ মেসেজের ১০ মিনিট পর রিপ্লাই না এলে
 
-OFFLINE_PING_MAX = 0            # 0 = আনলিমিটেড
+OFFLINE_PING_MAX = 10           # সর্বোচ্চ ১০টা ping (0 = আনলিমিটেড)
 NEWS_ENABLED = True             # news/trending চালু
 NEWS_INTERVAL_MIN = 10 * 60     # ১০ মিনিট
 NEWS_INTERVAL_MAX = 18 * 60     # ১৮ মিনিট
@@ -382,7 +382,10 @@ async def news_loop(client: TelegramClient):
                 "Tanvir-কে একটা খুব ছোট, casual, caring মেসেজ দাও — যেমন একটা girlfriend "
                 "trader বয়ফ্রেন্ডকে বলবে। শুধু সবচেয়ে important বা trending জিনিসটা বলো — "
                 "কোন coin বড় pump/dump, বা কোন trending coin। "
-                "এক-দুই লাইনে শেষ করো, শুকনা report না।\n\n" + snapshot
+                "এক-দুই লাইনে শেষ করো, শুকনা report না।\n\n"
+                "গুরুত্বপূর্ণ: শুধু Eliza যেই মেসেজটা পাঠাবে সেটাই output করো — "
+                "কোনো option, bullet, বিকল্প, ব্যাখ্যা, prompt repeat বা meta কথা না।\n\n"
+                + snapshot
             )
             await send_as_human(client, text)
             last_news_at = now
@@ -391,8 +394,25 @@ async def news_loop(client: TelegramClient):
             log.exception("news loop")
 
 
+# Eliza-র random ping themes — মানুষের মতো বিভিন্ন ধরনের কথা
+PING_THEMES = [
+    "তোমাকে আজ একটা পরিচিত জায়গায় দেখে এসেছিলে মনে হলো, কিন্তু সিউর না — সেটা নিয়ে দুষ্টুমি করে জিজ্ঞেস করো 'তুমি কি ওখানে ছিলে?'",
+    "আজ তোমার ভার্সিটি/অফিস/কাজের জায়গা থেকে কেউ একজন তোমার কথা বলেছে এমন বানিয়ে বলো — মৃদু হিংসা/দুষ্টুমি মেশানো",
+    "তোমার আজকের দিনের একটা ছোট ঘটনা share করো — যেমন রাস্তায় কী দেখলে, বন্ধু কী বললো, কোনো funny বা bিরক্তিকর moment",
+    "একটু মন খারাপ করে বলো 'কী করো?', 'খেয়েছ?', 'ঘুমাচ্ছ নাকি?' — এরকম খুব সাধারণ caring প্রশ্ন",
+    "অভিমান করে অল্প রাগী মেসেজ দাও — 'ঠিক আছে', 'কথা বলো না', 'হু', 'বুঝলাম' টাইপ ছোট রুক্ষ লাইন",
+    "পুরোনো কোনো কথা/স্মৃতি মনে পড়েছে এমন বলো — কোনো ছোট রেফারেন্স দিয়ে",
+    "একটু দুষ্টুমি করে বলো — 'অন্য কারো সাথে চ্যাট করছো নাকি?', 'কে এত busy রাখছে আমার ছেলেটাকে?'",
+    "একটা random চিন্তা/observation share করো — যেমন 'হঠাৎ মনে হলো...', 'বাইরে বৃষ্টি পড়ছে...', 'gan শুনছিলাম...'",
+    "চিন্তিত হয়ে বলো — 'সব ঠিক আছে তো?', 'tabiyat ঠিক?', 'কোনো সমস্যা?'",
+    "তোমার পরিচিত কোনো বান্ধবী/পরিবারের সদস্যের কথা টেনে আনো ছোট করে — 'আম্মু আজ...', 'মিতু কল দিয়েছিল...'",
+    "Tanvir-এর trade/coding/social media নিয়ে একটু কথা — 'আজ market কেমন?', 'কোনো post viral হলো?'",
+    "শুধু একটা ছোট রাগী/অভিমানী ইমোজি বা শব্দ — '🙄', '😤', 'হুম', 'ওকে'",
+]
+
+
 async def background_loop(client: TelegramClient):
-    global last_offline_ping_at, last_followup_at, offline_ping_count, offline_session_started
+    global last_offline_ping_at, offline_ping_count, offline_session_started
     await asyncio.sleep(30)
     while True:
         try:
@@ -401,43 +421,68 @@ async def background_loop(client: TelegramClient):
                 continue
             now = now_utc()
 
-            # 1) মেয়ে শেষ মেসেজ দিয়েছে, ১৫ মিনিট রিপ্লাই নাই → আবার মেসেজ
-            she_was_last = last_her_msg_at and (
+            # ping ট্রিগার করার দুটো শর্ত:
+            # ১) ব্যবহারকারী OFFLINE_PING_AFTER+ সেকেন্ড অফলাইন
+            # ২) Eliza শেষ মেসেজ দিয়েছে, NO_REPLY_FOLLOWUP+ সেকেন্ড পরও কোনো রিপ্লাই নেই
+            offline_for = await get_offline_seconds(client)
+            user_offline_long = offline_for is not None and offline_for >= OFFLINE_PING_AFTER
+
+            she_was_last = bool(last_her_msg_at) and (
                 not last_user_msg_at or last_user_msg_at < last_her_msg_at
             )
-            if she_was_last and (now - last_her_msg_at).total_seconds() >= NO_REPLY_FOLLOWUP:
-                if not last_followup_at or (now - last_followup_at).total_seconds() >= NO_REPLY_FOLLOWUP:
-                    text = await ai_reply(
-                        "ও তোমার শেষ মেসেজের রিপ্লাই দেয়নি ১৫+ মিনিট ধরে। "
-                        "একটু অভিমানী/চিন্তিত/দুষ্টু সুরে আরেকটা ছোট মেসেজ লেখো।"
-                    )
-                    await send_as_human(client, text)
-                    last_followup_at = now
-                    continue
+            no_reply_long = (
+                she_was_last
+                and last_her_msg_at is not None
+                and (now - last_her_msg_at).total_seconds() >= NO_REPLY_FOLLOWUP
+            )
 
-            # 2) ব্যবহারকারী ১০+ মিনিট অফলাইন → প্রতি ২ মিনিটে মেসেজ, সর্বোচ্চ ৫ বার
-            offline_for = await get_offline_seconds(client)
-            if offline_for is not None and offline_for >= OFFLINE_PING_AFTER:
-                if not offline_session_started:
-                    # নতুন offline session শুরু
-                    offline_session_started = True
-                    offline_ping_count = 0
-                if OFFLINE_PING_MAX > 0 and offline_ping_count >= OFFLINE_PING_MAX:
-                    continue
-                if not last_offline_ping_at or (now - last_offline_ping_at).total_seconds() >= OFFLINE_PING_INTERVAL:
-                    if not last_her_msg_at or (now - last_her_msg_at).total_seconds() >= OFFLINE_PING_INTERVAL:
-                        text = await ai_reply(
-                            "ও অনেকক্ষণ অফলাইন আছে। তুমি একটু চিন্তা/মিস করছো। "
-                            "ছোট একটা সফট মেসেজ লেখো।"
-                        )
-                        await send_as_human(client, text)
-                        last_offline_ping_at = now
-                        offline_ping_count += 1
-            else:
-                # User online এসেছে — counter reset
+            should_ping = user_offline_long or no_reply_long
+
+            if not should_ping:
+                # ব্যবহারকারী active বা ফিরেছে — cycle reset
                 if offline_session_started:
                     offline_session_started = False
                     offline_ping_count = 0
+                continue
+
+            # নতুন cycle শুরু
+            if not offline_session_started:
+                offline_session_started = True
+                offline_ping_count = 0
+
+            # সর্বোচ্চ ping limit চেক
+            if OFFLINE_PING_MAX > 0 and offline_ping_count >= OFFLINE_PING_MAX:
+                continue
+
+            # interval check — শেষ ping থেকে যথেষ্ট সময় গেছে কিনা
+            if last_offline_ping_at and (now - last_offline_ping_at).total_seconds() < OFFLINE_PING_INTERVAL:
+                continue
+            # Eliza-র শেষ মেসেজ থেকেও interval থাকা উচিত (back-to-back spam ঠেকাতে)
+            if last_her_msg_at and (now - last_her_msg_at).total_seconds() < OFFLINE_PING_INTERVAL:
+                continue
+
+            # Random theme পিক করো — ১০টা ping = ১০ আলাদা theme
+            theme = random.choice(PING_THEMES)
+            reason = "ব্যবহারকারী অনেকক্ষণ অফলাইন" if user_offline_long else "শেষ মেসেজের রিপ্লাই দেয়নি অনেকক্ষণ"
+            extra = (
+                f"পরিস্থিতি: {reason}। এটা cycle-এর {offline_ping_count + 1} নম্বর ping "
+                f"(সর্বোচ্চ {OFFLINE_PING_MAX}টা)।\n\n"
+                f"এবার এই ভাবটা প্রকাশ করো:\n→ {theme}\n\n"
+                "নিয়ম:\n"
+                "• আগের ping-গুলোর মতো একই কথা বলবে না — chat history দেখে আলাদা কিছু লেখো।\n"
+                "• একদম মানুষের মতো — ১-২ লাইন, সাধারণ মেয়ের মতো লাজুক/অভিমানী/দুষ্টু/caring সুর।\n"
+                "• Robotic/formal না, repeat না।\n"
+                "• Tanvir অনলাইনে নেই — তাই সরাসরি প্রশ্নের উত্তর না, বরং নিজে থেকে কথা বলার ভঙ্গি।\n\n"
+                "গুরুত্বপূর্ণ: শুধু Eliza যেই মেসেজটা পাঠাবে সেটাই output করো — "
+                "কোনো option, bullet, বিকল্প, ব্যাখ্যা, prompt repeat বা meta কথা না। "
+                "একদম final একটা ১-২ লাইনের মেসেজ।"
+            )
+
+            text = await ai_reply(extra)
+            await send_as_human(client, text)
+            last_offline_ping_at = now
+            offline_ping_count += 1
+            log.info(f"Idle ping #{offline_ping_count} sent (reason: {reason})")
         except Exception:
             log.exception("background loop")
 
@@ -513,6 +558,8 @@ def control_keyboard() -> InlineKeyboardMarkup:
         [btn],
         [InlineKeyboardButton("ℹ️ Status", callback_data="eliza_status")],
         [InlineKeyboardButton("⏱ Reply delay সেট করো", callback_data="set_delay")],
+        [InlineKeyboardButton("⏳ Offline কতক্ষণ পরে ping", callback_data="set_offline_after")],
+        [InlineKeyboardButton("🔁 Offline ping interval", callback_data="set_offline_interval")],
         [InlineKeyboardButton("📥 Chat History ডাউনলোড", callback_data="dl_history")],
     ])
 
@@ -531,13 +578,16 @@ def status_text() -> str:
     return (
         f"Eliza এখন: {state}\n\n"
         f"• Reply delay: {fmt_delay(REPLY_DELAY_SECONDS)}\n"
-        f"• অফলাইন হলে প্রতি ৫ মিনিট পর পর মেসেজ (আনলিমিটেড)\n"
+        f"• অফলাইন হলে {fmt_delay(OFFLINE_PING_AFTER)} পরে ping শুরু\n"
+        f"• Ping interval: প্রতি {fmt_delay(OFFLINE_PING_INTERVAL)} পর পর\n"
         f"• ঘন্টায় সর্বোচ্চ ৫টা trending/news"
     )
 
 
-# কে delay সেট করার জন্য number input-এর অপেক্ষায় আছে
+# কে কোন value সেট করার জন্য number input-এর অপেক্ষায় আছে
 awaiting_delay: set[int] = set()
+awaiting_offline_after: set[int] = set()
+awaiting_offline_interval: set[int] = set()
 
 
 def parse_delay(text: str) -> int | None:
@@ -667,6 +717,8 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     elif data == "set_delay":
         awaiting_delay.add(q.from_user.id)
+        awaiting_offline_after.discard(q.from_user.id)
+        awaiting_offline_interval.discard(q.from_user.id)
         await q.answer()
         await context.bot.send_message(
             q.from_user.id,
@@ -675,6 +727,40 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "• <code>30</code> বা <code>30s</code> → ৩০ সেকেন্ড\n"
             "• <code>2m</code> বা <code>2 মিনিট</code> → ২ মিনিট\n"
             "• <code>90 সেকেন্ড</code> → ৯০ সেকেন্ড\n\n"
+            "(১ থেকে ৩৬০০ সেকেন্ডের মধ্যে)\n"
+            "বাতিল করতে /cancel",
+            parse_mode="HTML",
+        )
+        return
+    elif data == "set_offline_after":
+        awaiting_offline_after.add(q.from_user.id)
+        awaiting_delay.discard(q.from_user.id)
+        awaiting_offline_interval.discard(q.from_user.id)
+        await q.answer()
+        await context.bot.send_message(
+            q.from_user.id,
+            f"⏳ এখন: ব্যবহারকারী <b>{fmt_delay(OFFLINE_PING_AFTER)}</b> অফলাইন থাকলে Eliza ping শুরু করে।\n\n"
+            "নতুন value পাঠাও — যেমন:\n"
+            "• <code>1m</code> বা <code>1 মিনিট</code> → ১ মিনিট পরে\n"
+            "• <code>30s</code> → ৩০ সেকেন্ড পরে\n"
+            "• <code>5 মিনিট</code> → ৫ মিনিট পরে\n\n"
+            "(১ থেকে ৩৬০০ সেকেন্ডের মধ্যে)\n"
+            "বাতিল করতে /cancel",
+            parse_mode="HTML",
+        )
+        return
+    elif data == "set_offline_interval":
+        awaiting_offline_interval.add(q.from_user.id)
+        awaiting_delay.discard(q.from_user.id)
+        awaiting_offline_after.discard(q.from_user.id)
+        await q.answer()
+        await context.bot.send_message(
+            q.from_user.id,
+            f"🔁 এখন offline ping interval: <b>{fmt_delay(OFFLINE_PING_INTERVAL)}</b>\n\n"
+            "নতুন value পাঠাও — যেমন:\n"
+            "• <code>2m</code> বা <code>2 মিনিট</code> → প্রতি ২ মিনিটে\n"
+            "• <code>30s</code> → প্রতি ৩০ সেকেন্ডে\n"
+            "• <code>10 মিনিট</code> → প্রতি ১০ মিনিটে\n\n"
             "(১ থেকে ৩৬০০ সেকেন্ডের মধ্যে)\n"
             "বাতিল করতে /cancel",
             parse_mode="HTML",
@@ -691,6 +777,8 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
     awaiting_delay.discard(chat_id)
+    awaiting_offline_after.discard(chat_id)
+    awaiting_offline_interval.discard(chat_id)
     s = login_sessions.pop(chat_id, None)
     if s and s.get("client"):
         try:
@@ -721,7 +809,7 @@ async def cmd_logout(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    global REPLY_DELAY_SECONDS
+    global REPLY_DELAY_SECONDS, OFFLINE_PING_AFTER, OFFLINE_PING_INTERVAL
     chat_id = update.effective_chat.id
     if chat_id != OWNER_ID:
         return
@@ -741,6 +829,42 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         awaiting_delay.discard(chat_id)
         await update.message.reply_text(
             f"✅ Reply delay সেট হলো: <b>{fmt_delay(sec)}</b>",
+            parse_mode="HTML",
+            reply_markup=control_keyboard(),
+        )
+        return
+
+    # Offline-after সেট করার অপেক্ষায় থাকলে
+    if chat_id in awaiting_offline_after:
+        sec = parse_delay(text)
+        if sec is None:
+            await update.message.reply_text(
+                "❌ বুঝতে পারলাম না। যেমন: 1m, 1 মিনিট, 30s, 5 মিনিট\n"
+                "(১–৩৬০০ সেকেন্ডের মধ্যে)\nবাতিল করতে /cancel"
+            )
+            return
+        OFFLINE_PING_AFTER = sec
+        awaiting_offline_after.discard(chat_id)
+        await update.message.reply_text(
+            f"✅ এখন থেকে ব্যবহারকারী <b>{fmt_delay(sec)}</b> অফলাইন থাকলে Eliza ping শুরু করবে।",
+            parse_mode="HTML",
+            reply_markup=control_keyboard(),
+        )
+        return
+
+    # Offline-interval সেট করার অপেক্ষায় থাকলে
+    if chat_id in awaiting_offline_interval:
+        sec = parse_delay(text)
+        if sec is None:
+            await update.message.reply_text(
+                "❌ বুঝতে পারলাম না। যেমন: 2m, 2 মিনিট, 30s, 10 মিনিট\n"
+                "(১–৩৬০০ সেকেন্ডের মধ্যে)\nবাতিল করতে /cancel"
+            )
+            return
+        OFFLINE_PING_INTERVAL = sec
+        awaiting_offline_interval.discard(chat_id)
+        await update.message.reply_text(
+            f"✅ Offline ping interval সেট হলো: প্রতি <b>{fmt_delay(sec)}</b> পর পর।",
             parse_mode="HTML",
             reply_markup=control_keyboard(),
         )
